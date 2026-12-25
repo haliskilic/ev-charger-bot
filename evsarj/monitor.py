@@ -175,6 +175,10 @@ class DeviceState:
     def plugged(self) -> bool:
         return self.work_state in DP.PLUGGED_STATES
 
+    def flowing(self) -> bool:
+        """Does the car draw power? Decided by DP9 alone; it follows the phase data by a few seconds."""
+        return self.power_total_kw > P_ON
+
     @property
     def power_kw(self) -> float:
         """Sum of voltage × current: the charger's own figures count only whole amps (226 V × 7.7 A is reported as 226 × 7 W).
@@ -224,7 +228,11 @@ class Monitor:
         self._last_cur_set_change = 0.0
         self._dp25_pending: tuple[float, float] | None = None  # (ts, kWh) received while plugged, decision pending
         self._start_msg: tuple[float, bool, float] | None = None  # (emit_at, first_segment, start_ts) deferred start/resume message
-        v = db.get_meta("last_dp25")
+        # The previous version kept "last_dp25" but did not update it from the first status reply after connecting, so it may be
+        # outdated: it still recognises a repeated value, but a different one in such a reply is then only the new baseline.
+        v = db.get_meta("dp25_seen")
+        self._dp25_known = v is not None
+        v = v or db.get_meta("last_dp25")
         self._last_dp25: int | None = int(v) if v else None
 
     # ------------------------------------------------------------------ entry points
@@ -312,12 +320,14 @@ class Monitor:
             elif key == DP.DP_SESSION_ENERGY:
                 st.dp25, st.dp25_ts = int(value), ts
                 last = self._last_dp25
+                known = self._dp25_known
+                if last != int(value) or not known:
+                    self.db.set_meta("dp25_seen", str(int(value)))
+                    self._last_dp25, self._dp25_known = int(value), True
                 if last == int(value):
                     continue  # a repeated value in a query reply: not an event
-                self.db.set_meta("last_dp25", str(int(value)))
-                self._last_dp25 = int(value)
-                if last is None and (snapshot or not self.initialized):
-                    continue  # first value ever, seen in a dump: it may belong to an older session, so it is only the baseline
+                if (snapshot or not self.initialized) and (not known or int(value) == 0):
+                    continue  # only the baseline: it may belong to an older session, or the counter was reset by a power cut
             changes[key] = (old, value)
         return changes
 
@@ -350,17 +360,17 @@ class Monitor:
                 self.sess.notes.append({"c": "unplug_bot_down"})
                 self._finish_unplug(ts, unplug_ts=when, reason="bot_down_unplug")
             else:
-                if self.sess.seg and self.st.power_kw <= P_ON:
+                if self.sess.seg and not self.st.flowing():
                     last = self.db.q1("SELECT MAX(ts) AS t FROM samples WHERE session_id=? AND power_kw>?", (self.sess.id, P_ON))
                     self._close_segment((last["t"] if last and last["t"] else ts), "unknown_restart")
-                elif not self.sess.seg and self.st.power_kw > P_ON:
+                elif not self.sess.seg and self.st.flowing():
                     self._open_segment(ts, quiet=True)
         elif self.st.plugged():
             self.sess = self._new_session(ts)
             self.sess.notes.append({"c": "plugged_at_start"})
             self.sess.nocharge_notified = True
             self.sess.scheduled_notified = True
-            if self.st.power_kw > P_ON:
+            if self.st.flowing():
                 self._open_segment(ts, quiet=True)
         self.sink.fast(self.sess is not None and self.sess.seg is not None)
         self._persist_session()
@@ -484,7 +494,7 @@ class Monitor:
                 self.db.insert_transition(ts, self.sess.id if self.sess else None, key, DP.DP_NAMES.get(key, key), old, new)
         # peak power and phase statistics
         s = self.sess
-        if s and s.seg and st.power_kw > P_ON and st.switch is not False:
+        if s and s.seg and st.flowing() and st.switch is not False:
             s.peak_kw = max(s.peak_kw, st.power_kw)
             s.seg.peak_kw = max(s.seg.peak_kw, st.power_kw)
             s.seg.history.append((ts, st.power_kw))
@@ -566,7 +576,7 @@ class Monitor:
             if self._pending_state is None or self._pending_state[0] != raw:
                 self._pending_state = (raw, st.work_state_ts if st.work_state_ts else ts)
             since = self._pending_state[1]
-            immediate = raw == "charger_charging" and st.power_kw > P_ON
+            immediate = raw == "charger_charging" and st.flowing()
             if (ts - since >= self.s.debounce_s or immediate) and not (in_reboot and raw == "charger_free"):
                 old = self._confirmed_state
                 self._confirmed_state = raw
@@ -590,7 +600,7 @@ class Monitor:
 
         # --- power-based charging segments ---
         if s:
-            if st.power_kw > P_ON and st.online and st.switch is not False:
+            if st.flowing() and st.online and st.switch is not False:
                 if s.seg is None and self._unplug_at is None:
                     self._open_segment(ts)
                 elif s.seg is not None:
@@ -617,7 +627,7 @@ class Monitor:
                 self._emit(ts, "no_charge", self.R.no_charge_after_plug(ts, since_plug, st))
 
         # --- "charging" reported but no current ---
-        if self._confirmed_state == "charger_charging" and st.power_kw <= P_ON and st.online:
+        if self._confirmed_state == "charger_charging" and not st.flowing() and st.online:
             self._nocurrent_since = self._nocurrent_since or ts
             # 0 A is expected once the car itself has ended the charge, and that was already reported
             ended_by_car = s is not None and s.seg is None and s.last_end_reason in ("car_full", "car_stopped")

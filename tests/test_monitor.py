@@ -146,6 +146,20 @@ class PowerTests(unittest.TestCase):
         self.assertEqual(b.mon.st.power_kw, 4.83)
         self.assertEqual(b.events()[-1], "charging_started")
 
+    def test_residual_current_before_the_total_does_not_backdate_the_end(self):
+        b = idle_bench()
+        b.plug_in(7.7)
+        b.charge(7.7, 660)  # steady power: the last change of DP9 is 11 minutes ago
+        for dp, amp in (("dp6", 0.1), ("dp7", 0.0), ("dp8", 0.0)):  # the phases drop first, a few W are left on one
+            b.push(**{dp: phase(amp)})
+        b.wait(5)
+        self.assertIsNotNone(b.mon.sess.seg)
+        ended = b.clock.t
+        b.push(dp9=0)
+        b.wait(65)
+        self.assertEqual(b.events()[-1], "car_stopped")
+        self.assertEqual(b.mon.sess.charge_end_ts, ended)
+
 
 class CounterTests(unittest.TestCase):
     """DP25 of a car that was unplugged while the bot could not see it."""
@@ -229,6 +243,32 @@ class CounterTests(unittest.TestCase):
         b.connect(dump("charger_wait", counter=1749))  # charged and unplugged unseen, then plugged in again
         b.wait(30)
         self.assertEqual(b.events(), [])
+        self.assertIsNone(b.mon.sess.energy_device)
+
+    def test_baseline_of_the_previous_version_may_be_outdated(self):
+        """The previous version did not store a value first seen in a status reply:
+        what it left behind can be older than the last session."""
+        b = self.charging_bench()
+        b.stop_bot(5)
+        b.db.x("DELETE FROM meta WHERE key='dp25_seen'")
+        b.db.set_meta("last_dp25", "42")
+        b.start_bot()
+        b.connect(dump("charger_charging", counter=123, power=4830))  # 1.23 kWh is still the previous session
+        b.wait(30)
+        self.assertEqual(b.events(), [])
+        self.assertIsNone(b.mon.sess.energy_device)
+        b.push(dp25=95)
+        b.push(dp3="charger_free")
+        b.wait(30)
+        self.assertEqual(b.last_session()["energy_device_kwh"], 0.95)
+
+    def test_zero_after_a_power_cut_is_not_a_record(self):
+        b = self.charging_bench()
+        b.disconnect()
+        b.wait(60)
+        b.connect(dump("charger_wait", counter=0), outage_s=60)
+        b.push(dp25=0)
+        b.wait(30)
         self.assertIsNone(b.mon.sess.energy_device)
 
 
