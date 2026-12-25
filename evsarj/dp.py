@@ -3,8 +3,8 @@
 Observed on a Hici 22 kW charger (Tuya category qccdz, protocol 3.4):
   3  work_state         enum   charger_free / charger_wait / charger_charging (+ defined but never seen: insert, pause, end, fault, free_fault)
   4  charge_cur_set     A      6..48 (briefly 6 right after a reboot)
-  6/7/8 phase_a/b/c     raw    7 bytes: voltage(2B, x0.1 V) + current(3B, x0.001 A) + power(2B, x0.001 kW)
-  9  power_total        kW     x0.001 (equals the sum of the three phases)
+  6/7/8 phase_a/b/c     raw    7 bytes: voltage(2B, x0.1 V) + current(3B, x0.001 A) + power(2B, x0.001 kW, counts only whole amps)
+  9  power_total        kW     x0.001 (equals the sum of the three phase powers, so it is too low as well)
   10 fault              bitmap 16 bits
   14 work_mode          enum   charge_now / charge_pct / charge_energy / charge_schedule / charge_delay
   18 switch             bool   the "start/stop charging" toggle of the app; flips off for 6 s on unplug, then back on

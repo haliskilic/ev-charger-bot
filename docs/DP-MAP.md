@@ -10,8 +10,8 @@ Measured on 2026-10-11 with a live cable-in/cable-out/charge/stop/resume/unplug/
 |---|---|---|---|---|---|
 | 3 | `work_state` | Charger state | enum | pushed on change, **but not always** (poll needed) | `charger_free`, `charger_wait`, `charger_charging` |
 | 4 | `charge_cur_set` | Current limit | A, 6–48 | in status replies | 32 (briefly 6 right after a reboot) |
-| 6 / 7 / 8 | `phase_a` / `phase_b` / `phase_c` | Phase A/B/C | raw, 7 bytes: V (2 B, ×0.1) + A (3 B, ×0.001) + kW (2 B, ×0.001) | pushed every ~6 s | `08e4 001e14 062c` = 228.0 V, 7.7 A, 1.596 kW |
-| 9 | `power_total` | Total power | kW, ×0.001 | pushed on change | 4655 = 4.655 kW (= sum of the phases) |
+| 6 / 7 / 8 | `phase_a` / `phase_b` / `phase_c` | Phase A/B/C | raw, 7 bytes: V (2 B, ×0.1) + A (3 B, ×0.001) + kW (2 B, ×0.001) | pushed every ~6 s | `08e8 001e14 063c` = 228.0 V, 7.7 A, 1.596 kW (= 228 × 7, see below) |
+| 9 | `power_total` | Total power | kW, ×0.001 | pushed on change | 4655 = 4.655 kW (= sum of the phases' kW) |
 | 10 | `fault` | Fault bitmap (16 bits) | bitmap | in status replies | 0 |
 | 14 | `work_mode` | Work mode | enum `charge_now` / `charge_pct` / `charge_energy` / `charge_schedule` / `charge_delay` | pushed periodically (~37 s) | `charge_now` ("Real-time charge" in the app) |
 | 18 | `switch` | Charging enabled (the app's start/stop button) | bool | pushed on change and periodically | true |
@@ -20,6 +20,10 @@ Measured on 2026-10-11 with a live cable-in/cable-out/charge/stop/resume/unplug/
 | 25 | `charge_energy_once` | Session energy | kWh, ×0.01 | **only on unplug** or when the charger closes its record; repeated in query replies | 56 = 0.56 kWh |
 
 Enum values defined in the cloud model but **never observed** on this device: `charger_insert`, `charger_pause`, `charger_end`, `charger_fault`, `charger_free_fault`. The bot handles them anyway.
+
+### The reported power is too low
+
+The charger calculates its kW values (DP6/7/8 and their sum DP9) as voltage × the **whole amps** of the current: 226 V × 7.7 A is reported as 1582 W (226 × 7) instead of 1740 W. All 125 phase records with current in the capture follow this rule. The error therefore depends on the current: none at 16.0 A, 9 % at 7.7 A. By the same rule a phase below 1 A would be reported as 0 W (not measured). The session counter DP25 is not affected: voltage × current adds up to 0.56 kWh over the recorded session, as the counter says, and the reported power only to 0.51 kWh.
 
 ### Fault bits (DP10)
 
@@ -61,8 +65,9 @@ Enum values defined in the cloud model but **never observed** on this device: `c
 - "Stopped from the app" is decided 10 s after `switch` goes false, unless `free` follows (that was an unplug).
 - A charging segment ends after 60 s at 0 W; the end reason is chosen from `switch`, `fault`, online state and the shape of the last 5 minutes (taper → "car full").
 - DP25 counts only when its value changes; while plugged it is held for 20 s to see whether an unplug follows.
-- Energy is integrated from power readings per tariff band and compared with DP25 in the summary.
-- Energy accuracy of the integration vs. the charger counter: within ~5–10 % on short sessions (the counter has 0.01 kWh resolution; power is reported on change only).
+- A new DP25 value in the first status reply after an outage or a restart belongs to the session that was left open. The first value ever seen in such a reply is only the starting point.
+- Power is the sum of voltage × current over the phases (see "The reported power is too low"). DP9 decides only whether power flows at all: phase data arrive before it when a charge starts and can stay stale after it when the charge ends. Its value is used while there are no phase data.
+- Energy is integrated from this power per tariff band and compared with DP25 in the summary. On the recorded session the two agree within 1 % (the counter has 0.01 kWh resolution).
 
 ## What the charger does **not** provide
 Lifetime energy counter · live session energy · temperature · control-pilot voltage · battery state of charge · power factor / frequency / leakage current value · its own "Record" history over LAN. Voltage resolution 1 V, current 0.1 A.
@@ -71,4 +76,4 @@ Lifetime energy counter · live session energy · temperature · control-pilot v
 
 ## Türkçe özet
 
-Yukarıdaki tablo 11.10.2026'daki canlı testle ölçüldü. Özet: DP3 durumu yalnızca `free` / `wait` / `charging` değerlerini gösterdi; faz verisi 7 baytlık ham kayıt (gerilim ×0,1 V, akım ×0,001 A, güç ×0,001 kW) ve toplamı DP9 ile birebir aynı; DP25 oturum sayacı yalnızca çıkarmada ya da cihazın kendi kaydını kapattığında (şarj başladıktan 12 saat, şarjsız 20 saat sonra) gelir; cihaz yeniden başlarken 3 sn `free` + 6 A gösterir; çıkarmada `switch` 6 sn kapanıp açılır; araç kilidi açılınca 0 A ile `charging` görülür. Cihazın vermedikleri: ömür boyu sayaç, canlı oturum enerjisi, sıcaklık, kontrol pilotu gerilimi, batarya yüzdesi, güç faktörü/frekans/kaçak akım değeri.
+Yukarıdaki tablo 11.10.2026'daki canlı testle ölçüldü. Özet: DP3 durumu yalnızca `free` / `wait` / `charging` değerlerini gösterdi; faz verisi 7 baytlık ham kayıt (gerilim ×0,1 V, akım ×0,001 A, güç ×0,001 kW) ve güçlerin toplamı DP9 ile birebir aynı; cihaz bu güçlerde akımın yalnız tam amper kısmını sayar (226 V × 7,7 A için 1740 yerine 1582 W), bu yüzden bot gücü gerilim × akımdan hesaplar, DP9'a yalnız güç var mı diye bakar; DP25 oturum sayacı yalnızca çıkarmada ya da cihazın kendi kaydını kapattığında (şarj başladıktan 12 saat, şarjsız 20 saat sonra) gelir; cihaz yeniden başlarken 3 sn `free` + 6 A gösterir; çıkarmada `switch` 6 sn kapanıp açılır; araç kilidi açılınca 0 A ile `charging` görülür. Cihazın vermedikleri: ömür boyu sayaç, canlı oturum enerjisi, sıcaklık, kontrol pilotu gerilimi, batarya yüzdesi, güç faktörü/frekans/kaçak akım değeri.

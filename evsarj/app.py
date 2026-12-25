@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 
 from telegram import Bot
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 
 from .config import Secrets, Settings
 from .db import DB
@@ -37,6 +37,7 @@ class App:
         self.tuya = TuyaClient(secrets, settings, self._post_from_thread, ip_override=db.get_meta("device_ip"))
         self._last_live = 0.0
         self._restart_sent = False
+        self._delivered: tuple[int, int] | None = None  # (outbox id, message id) of the last message Telegram accepted
         self._stopping = asyncio.Event()
 
     # ------------------------------------------------------------------ thread bridge
@@ -106,11 +107,11 @@ class App:
                 log.exception("error while handling %s", msg.get("kind"))
 
     def _send_restart_message(self) -> None:
-        self._restart_sent = True
         now = time.time()
         text = self.R.bot_restarted(now, self.monitor.st, self.monitor.sess)
         self.db.insert_event(now, None, "bot_started", text, None)
         self.db.enqueue("msg", text, now, silent=self.quiet_now())
+        self._restart_sent = True  # only once it is queued, so that a database error does not lose it
 
     async def tick(self) -> None:
         start = time.time()
@@ -119,12 +120,20 @@ class App:
             now = time.time()
             try:
                 self.monitor.on_tick(now)
+                if not self._restart_sent and now - start > 45:
+                    self._send_restart_message()  # charger unreachable for 45 s: announce the start anyway
             except Exception:
                 log.exception("tick error")
-            if not self._restart_sent and now - start > 45:
-                self._send_restart_message()  # charger unreachable for 45 s: announce the start anyway
 
     async def sender(self) -> None:
+        while not self._stopping.is_set():
+            try:
+                await self._deliver_queue()
+            except Exception:  # the database cannot be read or written (disk full): the queue is still there, try again
+                log.exception("message queue error")
+                await asyncio.sleep(10)
+
+    async def _deliver_queue(self) -> None:
         assert self.bot is not None
         while not self._stopping.is_set():
             row = self.db.next_outbox()
@@ -136,12 +145,7 @@ class App:
             except RetryAfter as e:
                 log.warning("Telegram rate limit: %s s", e.retry_after)
                 await asyncio.sleep(float(e.retry_after) + 1)
-            except (NetworkError, TimedOut) as e:
-                self.db.outbox_fail(row["id"], str(e), final=False)
-                wait = min(60, 5 * (row["attempts"] + 1))
-                log.warning("Telegram unreachable (%s), retrying in %d s", e, wait)
-                await asyncio.sleep(wait)
-            except BadRequest as e:
+            except BadRequest as e:  # a subclass of NetworkError, so it has to come first
                 msg = str(e).lower()
                 if "not modified" in msg:
                     self.db.outbox_done(row["id"], None)
@@ -150,6 +154,11 @@ class App:
                 else:
                     log.error("Telegram BadRequest: %s", e)
                     self.db.outbox_fail(row["id"], str(e), final=True)
+            except (NetworkError, TimedOut) as e:
+                self.db.outbox_fail(row["id"], str(e), final=False)
+                wait = min(60, 5 * (row["attempts"] + 1))
+                log.warning("Telegram unreachable (%s), retrying in %d s", e, wait)
+                await asyncio.sleep(wait)
             except Forbidden as e:
                 log.error("Telegram permission error: %s", e)
                 self.db.outbox_fail(row["id"], str(e), final=True)
@@ -168,18 +177,22 @@ class App:
         if kind == "msg" and now - row["event_ts"] > 120:
             text = self.R.L("delayed_prefix", when=self.R.F.when(row["event_ts"])) + "\n" + text
         if kind in ("msg", "live_create"):
-            m = await self.bot.send_message(
-                chat_id=self.sec.tg_chat_id, text=text, message_thread_id=self.sec.tg_thread_id,
-                parse_mode=ParseMode.HTML, disable_notification=silent,
-            )
-            self.db.outbox_done(row["id"], m.message_id)
+            if self._delivered is None or self._delivered[0] != row["id"]:
+                m = await self.bot.send_message(
+                    chat_id=self.sec.tg_chat_id, text=text, message_thread_id=self.sec.tg_thread_id,
+                    parse_mode=ParseMode.HTML, disable_notification=silent,
+                )
+                self._delivered = (row["id"], m.message_id)  # if the database fails below, the retry must not send it again
+            message_id = self._delivered[1]
             if kind == "live_create":
                 extra = json.loads(row["extra_json"] or "{}")
                 sid = extra.get("session_id")
                 if sid:
-                    self.db.update_session(sid, live_message_id=m.message_id)
+                    self.db.update_session(sid, live_message_id=message_id)
                     if self.monitor.sess and self.monitor.sess.id == sid:
-                        self.monitor.sess.live_message_id = m.message_id
+                        self.monitor.sess.live_message_id = message_id
+            self.db.outbox_done(row["id"], message_id)
+            self._delivered = None
         elif kind == "edit":
             await self.bot.edit_message_text(text=text, chat_id=self.sec.tg_chat_id, message_id=row["message_id"], parse_mode=ParseMode.HTML)
             self.db.outbox_done(row["id"], None)
@@ -257,6 +270,11 @@ class App:
         self.db.enqueue("msg", self.monthly_text(d, scheduled), time.time(), silent=self.quiet_now())
 
     # ------------------------------------------------------------------ lifecycle
+    @staticmethod
+    def _polling_error(e: TelegramError) -> None:
+        """One line instead of the library's traceback: it retries by itself and no update is lost."""
+        log.warning("Telegram polling error: %s", e)
+
     async def run(self) -> None:
         from .telegram_bot import build_application
 
@@ -265,7 +283,9 @@ class App:
         self.bot = application.bot
         await application.initialize()
         await application.start()
-        await application.updater.start_polling(allowed_updates=["message", "my_chat_member"], drop_pending_updates=True)
+        await application.updater.start_polling(
+            allowed_updates=["message", "my_chat_member"], drop_pending_updates=True, error_callback=self._polling_error,
+        )
         self.tuya.start()
         tasks = [
             asyncio.create_task(self.consume_queue(), name="queue"),

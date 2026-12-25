@@ -41,8 +41,8 @@ class ReplayTests(unittest.TestCase):
         s = rows[1]
         self.assertEqual(s["end_reason"], "car_stopped")
         self.assertAlmostEqual(s["energy_kwh"], 0.56, places=2)  # charger counter wins
-        self.assertTrue(0.45 <= s["energy_calc_kwh"] <= 0.60)
-        self.assertAlmostEqual(s["peak_kw"], 4.669, places=2)
+        self.assertAlmostEqual(s["energy_calc_kwh"], 0.56, delta=0.01)  # voltage × current agrees with the counter
+        self.assertAlmostEqual(s["peak_kw"], 5.099, places=2)
         self.assertTrue(400 <= s["charge_s"] <= 480)
         self.assertEqual(rows[0]["end_reason"], "no_charge")
         self.assertEqual(rows[2]["end_reason"], "no_charge")

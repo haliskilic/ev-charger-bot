@@ -2,8 +2,9 @@
 
 Read-only: the only things ever sent to the charger are status queries, DP queries (updatedps) and heartbeats.
 Pushed updates are received continuously; a full status is requested every 20 s while charging and every
-60 s when idle. On connection loss it reconnects with exponential back-off, rescans the LAN by Device ID if the
-IP changed, and raises a clear "authentication" event when the Local Key is no longer valid.
+60 s when idle. On connection loss it reconnects with exponential back-off (starting over after a healthy minute),
+rescans the LAN by Device ID if the IP changed, and raises a clear "authentication" event when the Local Key is no
+longer valid.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ QUERY_DPS = [6, 7, 8, 9, 25]
 HEARTBEAT_S = 10
 AUTH_RETRY_S = 15 * 60
 SCAN_MIN_INTERVAL_S = 120
+HEALTHY_S = 60  # a connection that has delivered data for longer than this resets the back-off
 
 
 class AuthError(Exception):
@@ -48,6 +50,8 @@ class TuyaClient(threading.Thread):
         self._dev: tinytuya.Device | None = None
         self._last_scan = 0.0
         self._auth_notified = 0.0
+        self._backoff = 1
+        self._failures = 0
 
     # ---- public ----
     def stop(self) -> None:
@@ -127,13 +131,9 @@ class TuyaClient(threading.Thread):
         return True
 
     def run(self) -> None:
-        backoff = 1
-        failures = 0
         while not self._stop.is_set():
             try:
                 self._session()
-                backoff = 1
-                failures = 0
             except AuthError as e:
                 now = time.time()
                 self._set_offline(now, "auth")
@@ -144,13 +144,13 @@ class TuyaClient(threading.Thread):
                 self._stop.wait(AUTH_RETRY_S)
             except Exception as e:
                 now = time.time()
-                failures += 1
-                log.warning("connection error: %s (attempt %d, waiting %d s)", e, failures, backoff)
+                self._failures += 1
+                log.warning("connection error: %s (attempt %d, waiting %d s)", e, self._failures, self._backoff)
                 self._set_offline(now, str(e))
-                if failures >= 3:
+                if self._failures >= 3:
                     self._scan_for_device()
-                self._stop.wait(backoff)
-                backoff = min(backoff * 2, 60)
+                self._stop.wait(self._backoff)
+                self._backoff = min(self._backoff * 2, 60)
             finally:
                 if self._dev is not None:
                     try:
@@ -171,6 +171,7 @@ class TuyaClient(threading.Thread):
         self._set_online(now)
         self._handle_dps(first, snapshot=True)
         dev.updatedps(QUERY_DPS)
+        connected = now
         last_poll = now
         last_hb = now
         while not self._stop.is_set():
@@ -194,5 +195,7 @@ class TuyaClient(threading.Thread):
                     if r.get("dps"):
                         self._handle_dps(r)
                     self.last_rx = time.time()
+            if self._failures and self.last_rx - connected > HEALTHY_S:
+                self._failures, self._backoff = 0, 1
             if time.time() - self.last_rx > self.settings.offline_after_s:
                 raise ConnError(f"no data for {self.settings.offline_after_s} s")

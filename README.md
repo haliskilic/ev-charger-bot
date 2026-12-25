@@ -84,15 +84,15 @@ Current limit 32 A · Mode: charge now
 ```
 ```
 ⚡ Charging started · 18:13
-4.66 kW · 7.7 / 7.6 / 7.6 A · 3 phase(s)
+5.07 kW · 7.7 / 7.6 / 7.6 A · 3 phase(s)
 ```
 ```
 ⏸ Charging stopped (from the app) · 18:17
-This session so far ~0.30 kWh · 4 min charging
+This session so far ~0.34 kWh · 4 min charging
 ```
 ```
 ▶️ Charging resumed · 18:19
-4.63 kW · 7.7 / 7.6 / 7.6 A · 3 phase(s)
+5.08 kW · 7.7 / 7.7 / 7.6 A · 3 phase(s)
 ```
 ```
 ✅ Charging complete · 21:02
@@ -102,7 +102,7 @@ Session: ~19.80 kWh · 1 h 52 min charging · avg 10.60 kW
 ```
 ⏹ Car ended charging · 18:22
 Power cut off abruptly: the car stopped the charge (timer, car-side fault or a full battery).
-Session: ~0.54 kWh · 7 min charging · avg 4.64 kW
+Session: ~0.56 kWh · 7 min charging · avg 4.68 kW
 ```
 ```
 ℹ️ Charging did not start · 11:26
@@ -171,8 +171,8 @@ Plugged in 18:13 · Charging 18:13–18:22 · Unplugged 18:24
 Plugged in for 11 min · actual charging 7 min
 
 Energy: 0.56 kWh (charger counter)
-  from power readings: 0.51 kWh (difference 9%)
-Power: avg 4.29 kW · peak 4.67 kW
+  from power readings: 0.56 kWh
+Power: avg 4.68 kW · peak 5.10 kW
 Phase A: 225–229 V · 7.7 A (avg 7.7 A)
 Phase B: 212–216 V · 7.6–7.7 A (avg 7.6 A)
 Phase C: 219–223 V · 7.5–7.6 A (avg 7.6 A)
@@ -338,7 +338,7 @@ Run from the project directory with the venv's Python, e.g. `venv/bin/python -m 
 The full, measured data-point map (numbers, codes, scaling, observed values and state signatures) is in **[docs/DP-MAP.md](docs/DP-MAP.md)**. Highlights:
 
 - `work_state` (DP3) only ever showed `charger_free` / `charger_wait` / `charger_charging` on the reference device; the bot still handles the other enum values.
-- Per-phase voltage/current/power arrive as 7-byte raw records (DP6/7/8) roughly every 6 s; the sum matches `power_total` (DP9) exactly.
+- Per-phase voltage/current/power arrive as 7-byte raw records (DP6/7/8) roughly every 6 s. The charger's own power values (and their sum, DP9) count only the whole amps of the current, so the bot uses voltage × current.
 - The session counter (DP25) is sent only on unplug or when the charger closes its own record (it does that after **12 hours** of charging, or after 20 hours plugged in without charging). The bot therefore also integrates power readings and shows both numbers. A quick unplug/re-plug also closes a record, so one session can span several records; the session total is their sum and the summary lists the parts.
 - The charger pushes most changes on its own, but not all (e.g. `charging` sometimes lags power), so the bot listens **and** polls (20 s charging / 60 s idle). A second connection from the Smart Life app does not disturb it.
 - Debouncing rules were derived from real captures: 3-second `free` + 6 A after a reboot, 6-second `switch` flicker on unplug, 0 A "charging" after the car unlocks. See the fixture-based regression test in `tests/test_replay.py`.

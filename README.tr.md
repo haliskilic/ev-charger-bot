@@ -84,15 +84,15 @@ Akım limiti 32 A · Mod: anında şarj
 ```
 ```
 ⚡ Şarj başladı · 18:13
-4,66 kW · 7,7 / 7,6 / 7,6 A · 3 faz
+5,07 kW · 7,7 / 7,6 / 7,6 A · 3 faz
 ```
 ```
 ⏸ Şarj durduruldu (uygulamadan) · 18:17
-Bu oturumda şu ana kadar ~0,30 kWh · 4 dk şarj
+Bu oturumda şu ana kadar ~0,34 kWh · 4 dk şarj
 ```
 ```
 ▶️ Şarj devam ediyor · 18:19
-4,63 kW · 7,7 / 7,6 / 7,6 A · 3 faz
+5,08 kW · 7,7 / 7,7 / 7,6 A · 3 faz
 ```
 ```
 ✅ Şarj tamamlandı · 21:02
@@ -102,7 +102,7 @@ Oturum: ~19,80 kWh · 1 sa 52 dk şarj · ort. 10,60 kW
 ```
 ⏹ Araç şarjı sonlandırdı · 18:22
 Güç aniden kesildi: şarjı araç durdurdu (zamanlayıcı, araç tarafında hata ya da dolu batarya olabilir).
-Oturum: ~0,54 kWh · 7 dk şarj · ort. 4,64 kW
+Oturum: ~0,56 kWh · 7 dk şarj · ort. 4,68 kW
 ```
 ```
 ℹ️ Şarj başlamadı · 11:26
@@ -171,8 +171,8 @@ Takıldı 18:13 · Şarj 18:13–18:22 · Çıkarıldı 18:24
 Takılı kaldı 11 dk · fiilen şarj 7 dk
 
 Enerji: 0,56 kWh (cihaz sayacı)
-  güç ölçümlerinden: 0,51 kWh (fark %9)
-Güç: ort. 4,29 kW · en yüksek 4,67 kW
+  güç ölçümlerinden: 0,56 kWh
+Güç: ort. 4,68 kW · en yüksek 5,10 kW
 Faz A: 225–229 V · 7,7 A (ort. 7,7 A)
 Faz B: 212–216 V · 7,6–7,7 A (ort. 7,6 A)
 Faz C: 219–223 V · 7,5–7,6 A (ort. 7,6 A)
@@ -336,7 +336,7 @@ Proje dizininden, venv'in Python'uyla çalıştırın, örn. `venv/bin/python -m
 Ölçülerek çıkarılmış tam veri noktası haritası (numara, kod, ölçek, gözlenen değerler ve durum imzaları) **[docs/DP-MAP.md](docs/DP-MAP.md)** dosyasındadır. Öne çıkanlar:
 
 - `work_state` (DP3) referans cihazda yalnızca `charger_free` / `charger_wait` / `charger_charging` gösterdi; bot diğer enum değerlerini de tanır.
-- Faz başına gerilim/akım/güç 7 baytlık ham kayıtlarla (DP6/7/8) yaklaşık 6 sn'de bir gelir; toplamı `power_total` (DP9) ile birebir eşleşir.
+- Faz başına gerilim/akım/güç 7 baytlık ham kayıtlarla (DP6/7/8) yaklaşık 6 sn'de bir gelir. Cihazın kendi güç değerleri (ve toplamları, DP9) akımın yalnız tam amper kısmını sayar; bot bu yüzden gerilim × akımı kullanır.
 - Oturum sayacı (DP25) yalnızca çıkarmada ya da cihaz kendi kaydını kapattığında gelir (şarj başladıktan **12 saat** sonra ya da şarjsız 20 saat takılı kalınca). Bot bu yüzden güç ölçümlerini de entegre eder ve iki değeri birlikte gösterir. Fişin hızlıca çıkarılıp takılması da bir kaydı kapatır; bir oturum birden fazla kayda yayılabilir, oturum toplamı kayıtların toplamıdır ve özet parçaları ayrıca listeler.
 - Cihaz çoğu değişikliği kendiliğinden gönderir ama hepsini değil (örn. `charging` bazen güçten geç gelir); bot hem dinler **hem** sorgular (şarjda 20 sn / boşta 60 sn). Smart Life uygulamasının ikinci bağlantısı botu etkilemez.
 - Titreme filtreleri gerçek kayıtlardan türetildi: yeniden başlatmada 3 sn `free` + 6 A, çıkarmada 6 sn `switch` titremesi, araç kilidi açılınca 0 A ile "charging". `tests/test_replay.py` bu kaydı regresyon testi olarak kullanır.

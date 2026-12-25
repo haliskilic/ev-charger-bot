@@ -5,7 +5,9 @@ Rules derived from the measurements in docs/DP-MAP.md:
   * "Charging started" is decided by power > 0; the charger also reports `charging` with 0 A right after the car unlocks.
   * Manual stop = `switch` off + `wait`; but `switch` flips off for 6 s on unplug, so the decision waits 10 s.
   * Car full / car stopped = `switch` on and power at 0 for 60 s.
-  * DP25 (session counter) arrives on unplug or when the charger closes its record (12-hour limit).
+  * DP25 (session counter) arrives on unplug or when the charger closes its record (12-hour limit); a record closed while
+    the bot could not see it is found in the next status reply and belongs to the session that was left open.
+  * Power = voltage × current; the charger's own kW values count only whole amps and just tell whether power flows.
 """
 
 from __future__ import annotations
@@ -160,9 +162,9 @@ class DeviceState:
     fault: int = 0
     timer_raw: str | None = None
     version: str | None = None
-    phases: dict = field(default_factory=lambda: {k: (0.0, 0.0, 0.0) for k in ("a", "b", "c")})
-    power_kw: float = 0.0
-    power_ts: float = 0.0
+    phases: dict = field(default_factory=lambda: {k: (0.0, 0.0, 0.0) for k in ("a", "b", "c")})  # V, A, V × A in kW
+    power_total_kw: float = 0.0  # the charger's own total (DP9)
+    power_ts: float = 0.0  # last change of DP9
     dp25: int | None = None
     dp25_ts: float = 0.0
     raw: dict = field(default_factory=dict)
@@ -172,6 +174,16 @@ class DeviceState:
 
     def plugged(self) -> bool:
         return self.work_state in DP.PLUGGED_STATES
+
+    @property
+    def power_kw(self) -> float:
+        """Sum of voltage × current: the charger's own figures count only whole amps (226 V × 7.7 A is reported as 226 × 7 W).
+
+        DP9 still decides whether power flows at all: the phase data arrive before it when a charge starts and can stay
+        stale after it when the charge ends. It is also the value to use while there are no phase data yet."""
+        if self.power_total_kw <= 0:
+            return 0.0
+        return round(sum(p[2] for p in self.phases.values()), 3) or self.power_total_kw
 
     def sample_dict(self) -> dict:
         a, b, c = self.phases["a"], self.phases["b"], self.phases["c"]
@@ -219,7 +231,7 @@ class Monitor:
     def on_dps(self, ts: float, dps: dict[str, Any], snapshot: bool = False) -> None:
         changes = self._apply_dps(ts, dps, snapshot)
         if not self.initialized:
-            self._initialize(ts)
+            self._initialize(ts, changes)
             return
         self._integrate(ts)
         self._react(ts, changes)
@@ -276,7 +288,8 @@ class Monitor:
             if key in DP.DP_PHASE:
                 dec = DP.decode_phase(value) if isinstance(value, str) else None
                 if dec:
-                    st.phases[DP.DP_PHASE[key]] = dec
+                    volt, amp, _ = dec
+                    st.phases[DP.DP_PHASE[key]] = (volt, amp, round(volt * amp / 1000.0, 3))
                 continue
             if old == value and key != DP.DP_SESSION_ENERGY:
                 continue
@@ -295,19 +308,21 @@ class Monitor:
             elif key == DP.DP_VERSION:
                 st.version = str(value)
             elif key == DP.DP_POWER:
-                st.power_kw, st.power_ts = int(value) / 1000.0, ts
+                st.power_total_kw, st.power_ts = int(value) / 1000.0, ts
             elif key == DP.DP_SESSION_ENERGY:
                 st.dp25, st.dp25_ts = int(value), ts
                 last = self._last_dp25
-                self._last_dp25 = int(value)
-                if snapshot or not self.initialized or last == int(value):
-                    continue  # startup dump or a repeated value in a query reply: not an event
+                if last == int(value):
+                    continue  # a repeated value in a query reply: not an event
                 self.db.set_meta("last_dp25", str(int(value)))
+                self._last_dp25 = int(value)
+                if last is None and (snapshot or not self.initialized):
+                    continue  # first value ever, seen in a dump: it may belong to an older session, so it is only the baseline
             changes[key] = (old, value)
         return changes
 
     # ------------------------------------------------------------------ startup
-    def _initialize(self, ts: float) -> None:
+    def _initialize(self, ts: float, changes: dict[str, tuple[Any, Any]]) -> None:
         self.initialized = True
         self._confirmed_state = self.st.work_state
         self._last_integrate_ts = ts
@@ -319,6 +334,13 @@ class Monitor:
             seg_row = self.db.open_segment(self.sess.id)
             if seg_row:
                 self.sess.seg = Segment(id=seg_row["id"], start_ts=seg_row["start_ts"], energy=seg_row["energy_kwh"] or 0.0)
+            if DP.DP_SESSION_ENERGY in changes:
+                # the charger closed a record while the bot was down: it belongs to the session that was left open
+                kwh = int(changes[DP.DP_SESSION_ENERGY][1]) / 100.0
+                if self.st.plugged():
+                    self._dp25_pending = (ts, kwh)
+                else:
+                    self._assign_device_energy(self.sess, kwh)
             if not self.st.plugged():
                 # the car was unplugged while the bot was down
                 last = self.db.q1("SELECT MAX(ts) AS t FROM samples WHERE session_id=?", (self.sess.id,))
@@ -597,7 +619,9 @@ class Monitor:
         # --- "charging" reported but no current ---
         if self._confirmed_state == "charger_charging" and st.power_kw <= P_ON and st.online:
             self._nocurrent_since = self._nocurrent_since or ts
-            if not self._nocurrent_warned and ts - self._nocurrent_since >= self.s.no_current_s:
+            # 0 A is expected once the car itself has ended the charge, and that was already reported
+            ended_by_car = s is not None and s.seg is None and s.last_end_reason in ("car_full", "car_stopped")
+            if not ended_by_car and not self._nocurrent_warned and ts - self._nocurrent_since >= self.s.no_current_s:
                 self._nocurrent_warned = True
                 self._emit(ts, "no_current", self.R.no_current(ts, ts - self._nocurrent_since, st))
                 self._warn({"c": "no_current", "t": ts})
